@@ -6,7 +6,10 @@ Usage:  python build_dataset.py            # downloads real weather (needs inter
         python build_dataset.py --selftest # pipeline check with dummy weather (NOT real data)
 """
 import sys, time, json, urllib.request, urllib.parse
+from pathlib import Path
 import numpy as np, pandas as pd
+
+BASE_DIR = Path(__file__).resolve().parent
 
 START, END = "2020-01-01", "2024-12-31"
 PLANT_YEARS = [2021, 2022, 2023]          # planting dates: 1st of every month
@@ -48,13 +51,23 @@ def kc_curve(c):
 
 def main():
     selftest = "--selftest" in sys.argv
-    crops = pd.read_csv("crop_reference.csv"); locs = pd.read_csv("locations.csv")
-    soils = pd.read_csv("soil_reference.csv"); eff = pd.read_csv("efficiency_reference.csv")
+    crops = pd.read_csv(BASE_DIR / "crop_reference.csv")
+    locs = pd.read_csv(BASE_DIR / "locations.csv")
+    eff = pd.read_csv(BASE_DIR / "efficiency_reference.csv")
+    if not locs["country"].str.casefold().eq("india").all():
+        raise ValueError("India-only project: locations.csv contains a non-India location")
+    soil_map_path = BASE_DIR / "reference" / "location_soil_group_mapping.csv"
+    soil_mapping = pd.read_csv(soil_map_path).set_index("location")
+    location_soils = soil_mapping["representative_soil_group"].to_dict()
+    location_states = locs.set_index("location")["state"].to_dict()
     wx_all, weekly = [], []
     for L in locs.itertuples():
         w = (dummy if selftest else fetch)(L.latitude, L.longitude).set_index("date")
         w = w.fillna({"rain_mm": 0}).interpolate()
-        wx = w.reset_index(); wx.insert(0, "location", L.location); wx_all.append(wx)
+        wx = w.reset_index(); wx.insert(0, "location", L.location); wx.insert(1, "state", L.state); wx.insert(2, "country", "India")
+        wx["weather_source"] = "synthetic_selftest" if selftest else "Open-Meteo Historical Archive"
+        wx["weather_data_status"] = "synthetic_test_data" if selftest else "historical_api_data"
+        wx_all.append(wx)
         w["rain_eff_mm"] = np.where(w.rain_mm > RAIN_MIN_MM, RAIN_EFF * w.rain_mm, 0.0)
         for c in crops.itertuples():
             kc, stg = kc_curve(c); n = len(kc)
@@ -69,12 +82,12 @@ def main():
                     g = df.groupby("week").agg(stage=("stage", lambda x: x.mode()[0]), kc_mean=("kc", "mean"),
                         et0_mm=("et0", "sum"), etc_mm=("etc", "sum"), rain_mm=("rain", "sum"), eff_rain_mm=("pe", "sum")).reset_index()
                     g["net_irrig_mm"] = (g.etc_mm - g.eff_rain_mm).clip(lower=0)
-                    g.insert(0, "planting_date", p.date()); g.insert(0, "crop", c.crop); g.insert(0, "location", L.location)
+                    g.insert(0, "planting_date", p.date()); g.insert(0, "crop", c.crop); g.insert(0, "location", L.location); g.insert(1, "state", L.state); g.insert(2, "country", "India")
                     g["week_start"] = (p + pd.to_timedelta(g.week * 7, unit="D")).dt.date
                     weekly.append(g)
-    pd.concat(wx_all).to_csv("weather_daily.csv", index=False)
+    pd.concat(wx_all).to_csv(BASE_DIR / "weather_daily.csv", index=False)
     W = pd.concat(weekly, ignore_index=True)
-    W.round(3).to_csv("weekly_crop_water_demand.csv", index=False)
+    W.round(3).to_csv(BASE_DIR / "weekly_crop_water_demand.csv", index=False)
     print("weekly rows:", len(W))
 
     # QAOA-ready allocation instances (scenario generation: random crop mix, soil, method, supply)
@@ -90,14 +103,18 @@ def main():
             if len(sub): picks.append(sub.iloc[rng.integers(len(sub))])
         if len(picks) < 3: continue
         meth = eff.sample(1, random_state=int(rng.integers(1e9))).iloc[0]
-        soil = rng.choice(soils.soil_type); area = rng.choice([0.5, 1, 2, 3, 5])
+        soil = location_soils.get(loc)
+        if soil is None:
+            raise ValueError(f"No India soil-group mapping for location: {loc}")
+        area = rng.choice([0.5, 1, 2, 3, 5])
         D = [round(r.net_irrig_mm * area * 10 / meth.application_efficiency, 1) for r in picks]  # m3 (1 mm on 1 ha = 10 m3)
         Wsup = round(sum(D) * rng.uniform(0.4, 0.9), 1)
         for r, d in zip(picks, D):
-            rows.append(dict(instance_id=k, location=loc, soil_type=soil, irrigation_method=meth.irrigation_method,
+            rows.append(dict(instance_id=k, location=loc, state=location_states[loc], country="India", soil_type=soil, soil_assignment_status="synthetic_regional_proxy_not_field_survey", soil_hydraulic_properties_status="not_integrated_pending_source_linked_properties", scenario_data_status="synthetic_allocation_scenario", irrigation_method=meth.irrigation_method,
                 efficiency=meth.application_efficiency, field_area_ha=area, crop=r.crop, stage=r.stage,
                 week_start=r.week_start, net_irrig_mm=round(r.net_irrig_mm, 2), demand_m3=d,
                 priority_weight=r.stage_w, supply_m3=Wsup))
-    pd.DataFrame(rows).to_csv("allocation_instances.csv", index=False)
+    pd.DataFrame(rows).to_csv(BASE_DIR / "allocation_instances.csv", index=False)
     print("instances:", len(rows) // CROPS_PER_INSTANCE, "(approx)")
-main()
+if __name__ == "__main__":
+    main()
